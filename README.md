@@ -15,9 +15,13 @@ Deterministic two-phase solver for the make.fun `rubiks-cube-solver-01` bounty.
 - Each cube is searched in 6 views (3 axes x inverse). Phase-1 solutions are
   enumerated by depth and each resulting phase-2 state is solved optimally
   within the remaining bound, keeping the shortest total solution found.
-- A second pass spends a global node budget on long phase-1 depths (13-14)
-  for the worst cubes first, where a short phase 2 can still beat the
-  exhaustive depth<=12 optimum.
+- A second pass spends a global node budget (70M nodes) on long phase-1
+  depths (13-14) for the worst cubes first, where a short phase 2 can
+  still beat the exhaustive depth<=12 optimum.
+- The search kernel is a small embedded WebAssembly module (authored in
+  AssemblyScript; all tables are built at runtime into its memory). If
+  WebAssembly is unavailable, a pure-JS fallback runs the same search
+  with a smaller node budget.
 - Work is budgeted by node count, never by the clock, so repeated runs on
   the same input produce byte-identical output.
 

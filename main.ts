@@ -3,8 +3,11 @@
 // Strategy: for each of 6 views (3 axes x inverse), enumerate phase-1
 // solutions by depth with pairwise pruning tables plus an exact phase-1
 // distance table (depth <= 7), and solve phase 2 with pruning tables plus
-// an exact phase-2 BFS table (depth <= 7). Work is budgeted by node count,
-// never by the clock, so two runs produce identical output.
+// an exact phase-2 BFS table (depth <= 7). The enumeration kernel is a
+// small embedded WebAssembly module (authored in AssemblyScript, tables
+// built at runtime into its memory); a pure-JS path remains as fallback.
+// Work is budgeted by node count, never by the clock, so two runs produce
+// identical output.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -46,6 +49,14 @@ function fromFacelets(s) {
   return { cp, co, ep, eo };
 }
 const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
+// Full 18-move edge permutations (single application per move, for leaf replay).
+const MOVE_EP = [];
+for (let m = 0; m < 18; m++) {
+  const f = BASIC[(m / 3) | 0];
+  let cur = [0,1,2,3,4,5,6,7,8,9,10,11];
+  for (let k = 0; k <= m % 3; k++) { const nxt = new Array(12); for (let to = 0; to < 12; to++) nxt[to] = cur[f.ep[to]]; cur = nxt; }
+  MOVE_EP.push(Int8Array.from(cur));
+}
 function simplify(moves) {
   const out = [];
   for (const m of moves) {
@@ -106,13 +117,32 @@ let twistSlicePrune, flipSlicePrune, cornerSlicePrune, edgeSlicePrune, twistFlip
 const PHASE2_MOVES = [0, 1, 2, 9, 10, 11, 4, 7, 13, 16];
 const P2_ORDER = [0, 1, 2, 9, 10, 11, 4, 13, 7, 16];
 
+
+// ---- WASM search kernel (AssemblyScript source in work-v2/kernel.ts, embedded) ----
+const WASM_B64 = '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';
+const OFF = {"TWIST_MOVE": 0, "FLIP_MOVE": 78736, "SLICE_MOVE": 152464, "CORNER_MOVE": 170288, "UD_EDGE_MOVE": 1621808, "SLICE_PERM_MOVE": 3073328, "TSP": 3074192, "FSP": 4156760, "TFP": 5170520, "CORNER_SLICE": 9649496, "EDGE_SLICE": 10617176, "CORNER_DIST2": 11584856, "P1_KEYS": 11625176, "P2_KEYS": 78734040, "P2_PACKED": 87122648, "MOVE_EP": 91316952, "EP_IN": 91317168, "ENUM_STATE": 91317232, "SOL": 91319280, "PATH": 91319344, "EP_ARR": 91319408, "EP_TMP": 91319472, "P2_PATH": 91319536, "FRONTIER_A": 91319600, "FRONTIER_B": 105719600, "TOTAL": 120119600};
+let wasmMem = null, kernel = null;
+function initWasm() {
+  try {
+    const bytes = Buffer.from(WASM_B64, 'base64');
+    wasmMem = new WebAssembly.Memory({ initial: Math.ceil(OFF.TOTAL / 65536) });
+    const mod = new WebAssembly.Module(bytes);
+    const inst = new WebAssembly.Instance(mod, { env: { memory: wasmMem, abort: () => { throw new Error('wasm abort'); } } });
+    kernel = inst.exports;
+  } catch (e) { kernel = null; wasmMem = null; }
+}
+function view(name, Type, len) {
+  if (wasmMem) return new Type(wasmMem.buffer, OFF[name], len);
+  return new Type(len);
+}
+
 function buildMoveTables() {
-  twistMove = new Uint16Array(2187 * 18);
-  flipMove = new Uint16Array(2048 * 18);
-  sliceMove = new Uint16Array(495 * 18);
-  cornerMove = new Uint16Array(40320 * 18);
-  udEdgeMove = new Uint16Array(40320 * 18);
-  slicePermMove = new Uint16Array(24 * 18);
+  twistMove = view('TWIST_MOVE', Uint16Array, 2187 * 18);
+  flipMove = view('FLIP_MOVE', Uint16Array, 2048 * 18);
+  sliceMove = view('SLICE_MOVE', Uint16Array, 495 * 18);
+  cornerMove = view('CORNER_MOVE', Uint16Array, 40320 * 18);
+  udEdgeMove = view('UD_EDGE_MOVE', Uint16Array, 40320 * 18);
+  slicePermMove = view('SLICE_PERM_MOVE', Uint16Array, 24 * 18);
   const cur = new Int8Array(12), nxt = new Int8Array(12);
   for (let x = 0; x < 2187; x++) {
     let t = x, sum = 0;
@@ -210,8 +240,8 @@ function buildMoveTables() {
     }
   }
 }
-function bfsPrune(sizeA, sizeB, moveA, moveB, moves, goalA, goalB) {
-  const table = new Uint8Array(sizeA * sizeB).fill(255);
+function bfsPrune(sizeA, sizeB, moveA, moveB, moves, goalA, goalB, target) {
+  const table = target ? target.fill(255) : new Uint8Array(sizeA * sizeB).fill(255);
   const queue = new Int32Array(sizeA * sizeB);
   let qh = 0, qt = 0;
   const start = goalA * sizeB + goalB;
@@ -232,7 +262,7 @@ function bfsPrune(sizeA, sizeB, moveA, moveB, moves, goalA, goalB) {
 }
 function buildTwistFlip() {
   const size = 2187 * 2048;
-  const table = new Uint8Array(size).fill(255);
+  const table = view('TFP', Uint8Array, size).fill(255);
   const queue = new Int32Array(size);
   let qh = 0, qt = 0;
   table[0] = 0;
@@ -259,8 +289,8 @@ function p2Hash(cp, ep, sp) {
 function buildPhase2BFS() {
   const size = 1 << 21;
   p2Mask = size - 1;
-  p2Keys = new Uint32Array(size).fill(0xFFFFFFFF);
-  p2Packed = new Uint16Array(size);
+  p2Keys = view('P2_KEYS', Uint32Array, size).fill(0xFFFFFFFF);
+  p2Packed = view('P2_PACKED', Uint16Array, size);
   const insert = (cp, ep, sp, dist, moveToGoal) => {
     const key = cp * 40320 + ep;
     let h = p2Hash(cp, ep, sp);
@@ -321,9 +351,10 @@ function phase2Lookup(cp, ep, sp) {
 let p1Keys, p1Mask;
 const P1_MAX_DEPTH = 7;
 function buildPhase1BFS() {
-  const size = 1 << 25;
+  if (kernel) { p1Mask = (1 << 24) - 1; p1Keys = view('P1_KEYS', Uint32Array, 1 << 24); kernel.buildP1(); return; }
+  const size = 1 << 24;
   p1Mask = size - 1;
-  p1Keys = new Uint32Array(size).fill(0xFFFFFFFF);
+  p1Keys = view('P1_KEYS', Uint32Array, size).fill(0xFFFFFFFF);
   const insert = (tw, fl, sl, d) => {
     const key = (tw * 2048 + fl) * 495 + sl;
     let h = (Math.imul(key, 2654435761) >>> 8) & p1Mask;
@@ -369,14 +400,15 @@ function phase1ExactDist(tw, fl, sl) {
 }
 
 function initTables() {
+  initWasm();
   buildMoveTables();
   const all = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17];
-  twistSlicePrune = bfsPrune(2187, 495, twistMove, sliceMove, all, 0, SLICE_GOAL);
-  flipSlicePrune = bfsPrune(2048, 495, flipMove, sliceMove, all, 0, SLICE_GOAL);
-  cornerSlicePrune = bfsPrune(40320, 24, cornerMove, slicePermMove, PHASE2_MOVES, 0, 0);
-  edgeSlicePrune = bfsPrune(40320, 24, udEdgeMove, slicePermMove, PHASE2_MOVES, 0, 0);
+  twistSlicePrune = bfsPrune(2187, 495, twistMove, sliceMove, all, 0, SLICE_GOAL, view('TSP', Uint8Array, 2187 * 495));
+  flipSlicePrune = bfsPrune(2048, 495, flipMove, sliceMove, all, 0, SLICE_GOAL, view('FSP', Uint8Array, 2048 * 495));
+  cornerSlicePrune = bfsPrune(40320, 24, cornerMove, slicePermMove, PHASE2_MOVES, 0, 0, view('CORNER_SLICE', Uint8Array, 40320 * 24));
+  edgeSlicePrune = bfsPrune(40320, 24, udEdgeMove, slicePermMove, PHASE2_MOVES, 0, 0, view('EDGE_SLICE', Uint8Array, 40320 * 24));
   twistFlipPrune = buildTwistFlip();
-  cornerDist2 = new Uint8Array(40320).fill(255);
+  cornerDist2 = view('CORNER_DIST2', Uint8Array, 40320).fill(255);
   {
     const q = new Int32Array(40320);
     let qh = 0, qt = 0;
@@ -392,6 +424,10 @@ function initTables() {
   }
   buildPhase2BFS();
   buildPhase1BFS();
+  if (wasmMem) {
+    const mem = new Uint8Array(wasmMem.buffer);
+    for (let m = 0; m < 18; m++) mem.set(MOVE_EP[m], OFF.MOVE_EP + m * 12);
+  }
 }
 
 // ---------- search ----------
@@ -466,77 +502,91 @@ function phase2Search(cp, ep, sp, maxDepth, budget) {
 // Enumerate phase-1 solutions for the given depths; keep improving `best`.
 function searchView(cube, initialBest, budget, d1Order) {
   const tw0 = twistCoord(cube.co), fl0 = flipCoord(cube.eo), sl0 = sliceCoord(cube.ep);
+  const cp0 = permRank(cube.cp, 0, 8, 0);
   let best = initialBest, bestSol = null;
+  let nodes = budget.nodes;
+  const limit = budget.limit;
   const path = new Int8Array(24);
   const tsp = twistSlicePrune, fsp = flipSlicePrune, tfp = twistFlipPrune;
-  const tm = twistMove, fm = flipMove, sm = sliceMove;
+  const tm = twistMove, fm = flipMove, sm = sliceMove, cm = cornerMove;
   const hRoot = Math.max(tsp[tw0 * 495 + sl0], fsp[fl0 * 495 + sl0], tfp[tw0 * 2048 + fl0]);
-  // Scratch for leaf evaluation.
-  const cpArr = new Int8Array(8), epArr = new Int8Array(12);
-  const cpTmp = new Int8Array(8), epTmp = new Int8Array(12);
+  const epArr = new Int8Array(12), epTmp = new Int8Array(12);
   for (const d1 of d1Order) {
     if (d1 < hRoot || d1 >= best) continue;
-    const dfs = (tw, fl, sl, depth, prevFace, used) => {
-      if (++budget.nodes > budget.limit) { budget.exceeded = true; return true; }
+    const dfs = (tw, fl, sl, cp, depth, prevFace, used) => {
+      if (++nodes > limit) { budget.exceeded = true; return true; }
       if (depth === 0) {
-        if (tw === 0 && fl === 0 && sl === SLICE_GOAL) {
-          const d2max = best - d1 - 1;
-          if (d2max < 0) return false;
-          for (let i = 0; i < 8; i++) cpArr[i] = cube.cp[i];
-          for (let i = 0; i < 12; i++) epArr[i] = cube.ep[i];
-          for (let i = 0; i < used; i++) {
-            const m = path[i];
-            const f = BASIC[(m / 3) | 0];
-            for (let k = 0; k <= m % 3; k++) {
-              for (let to = 0; to < 8; to++) cpTmp[to] = cpArr[f.cp[to]];
-              cpArr.set(cpTmp);
-              for (let to = 0; to < 12; to++) epTmp[to] = epArr[f.ep[to]];
-              epArr.set(epTmp);
-            }
-          }
-          const cp = permRank(cpArr, 0, 8, 0);
-          const ep = permRank(epArr, 0, 8, 0);
-          const sp = permRank(epArr, 8, 4, 8);
-          const a = cornerSlicePrune[cp * 24 + sp], b = edgeSlicePrune[ep * 24 + sp];
-          if ((a > b ? a : b) <= d2max) {
-            const sol2 = phase2Search(cp, ep, sp, d2max, budget);
-            if (sol2) {
-              const total = simplify([...Array.from(path.subarray(0, used)), ...sol2]);
-              if (total.length < best) {
-                best = total.length;
-                bestSol = total;
-                if (budget.log) budget.log.push({ best, nodes: budget.nodes, d1 });
-              }
-            }
-          }
+        const d2max = best - d1 - 1;
+        if (d2max < 0 || cornerDist2[cp] > d2max) return false;
+        for (let i = 0; i < 12; i++) epArr[i] = cube.ep[i];
+        for (let i = 0; i < used; i++) {
+          const perm = MOVE_EP[path[i]];
+          for (let to = 0; to < 12; to++) epTmp[to] = epArr[perm[to]];
+          epArr.set(epTmp);
+        }
+        const sp = permRank(epArr, 8, 4, 8);
+        if (cornerSlicePrune[cp * 24 + sp] > d2max) return false;
+        const ep = permRank(epArr, 0, 8, 0);
+        if (edgeSlicePrune[ep * 24 + sp] > d2max) return false;
+        budget.nodes = nodes;
+        const sol2 = phase2Search(cp, ep, sp, d2max, budget);
+        nodes = budget.nodes;
+        if (sol2) {
+          const total = simplify([...Array.from(path.subarray(0, used)), ...sol2]);
+          if (total.length < best) { best = total.length; bestSol = total; }
         }
         return false;
       }
-      if (depth === P1_MAX_DEPTH) {
-        const ed = phase1ExactDist(tw, fl, sl);
-        if (ed < 0 || ed > depth) return false;
-      }
-      let h = tsp[tw * 495 + sl];
-      const hb = fsp[fl * 495 + sl]; if (hb > h) h = hb;
-      const hc = tfp[tw * 2048 + fl]; if (hc > h) h = hc;
-      if (h > depth || h === 0) return false;
+      if (depth === P1_MAX_DEPTH) { const ed = phase1ExactDist(tw, fl, sl); if (ed < 0 || ed > depth) return false; }
       const list = MOVES_BY_PREV[prevFace + 1];
+      const tb = tw * 18, fb = fl * 18, sb = sl * 18, cb = cp * 18;
+      const rem = depth - 1;
       for (let i = 0; i < list.length; i++) {
         const m = list[i];
-        const ntw = tm[tw * 18 + m], nfl = fm[fl * 18 + m], nsl = sm[sl * 18 + m];
-        if (tfp[ntw * 2048 + nfl] > depth - 1) continue;
-        if (tsp[ntw * 495 + nsl] > depth - 1) continue;
-        if (fsp[nfl * 495 + nsl] > depth - 1) continue;
+        const ntw = tm[tb + m], nfl = fm[fb + m], nsl = sm[sb + m];
+        if (tfp[ntw * 2048 + nfl] > rem) continue;
+        if (tsp[ntw * 495 + nsl] > rem) continue;
+        if (fsp[nfl * 495 + nsl] > rem) continue;
+        if (rem > 0 && ntw === 0 && nfl === 0 && nsl === SLICE_GOAL) continue;
         path[used] = m;
-        if (dfs(ntw, nfl, nsl, depth - 1, (m / 3) | 0, used + 1)) return true;
+        if (dfs(ntw, nfl, nsl, cm[cb + m], rem, (m / 3) | 0, used + 1)) return true;
         if (budget.exceeded) return true;
       }
       return false;
     };
-    dfs(tw0, fl0, sl0, d1, -1, 0);
+    dfs(tw0, fl0, sl0, cp0, d1, -1, 0);
+    if (budget.exceeded) break;
+  }
+  budget.nodes = nodes;
+  return bestSol ? { moves: bestSol, length: best } : null;
+}
+
+
+// Kernel-backed phase-1 enumeration for one view over the given depths.
+function searchViewKernel(cube, initialBest, budget, d1Order, mode = 0) {
+  const tw0 = twistCoord(cube.co), fl0 = flipCoord(cube.eo), sl0 = sliceCoord(cube.ep);
+  const cp0 = permRank(cube.cp, 0, 8, 0);
+  const hRoot = Math.max(twistSlicePrune[tw0 * 495 + sl0], flipSlicePrune[fl0 * 495 + sl0], twistFlipPrune[tw0 * 2048 + fl0]);
+  const mem = new Uint8Array(wasmMem.buffer);
+  mem.set(cube.ep, OFF.EP_IN);
+  let best = initialBest, bestSol = null;
+  for (const d1 of d1Order) {
+    if (d1 < hRoot || d1 >= best) continue;
+    const remaining = budget.limit - budget.nodes;
+    if (remaining <= 0) { budget.exceeded = true; break; }
+    const found = kernel.search(tw0, fl0, sl0, cp0, best, remaining, d1, mode);
+    budget.nodes += kernel.nodesUsed();
+    if (kernel.exceeded()) budget.exceeded = true;
+    if (found > 0 && found < best) {
+      best = found;
+      bestSol = Array.from(mem.subarray(OFF.SOL, OFF.SOL + found));
+    }
     if (budget.exceeded) break;
   }
   return bestSol ? { moves: bestSol, length: best } : null;
+}
+function searchAny(cube, best, budget, d1Order) {
+  return kernel ? searchViewKernel(cube, best, budget, d1Order) : searchView(cube, best, budget, d1Order);
 }
 
 // ---------- views (3 axes x inverse) ----------
@@ -620,26 +670,19 @@ function makeEnumerator(cube, d1, state, mapBack) {
           sEntered[fr] = 1;
           nodes++;
           if (depth === 0) {
-            if (sTw[fr] === 0 && sFl[fr] === 0 && sSl[fr] === SLICE_GOAL) {
-              const d2max = state.best - d1 - 1;
-              if (d2max >= 0) {
-                for (let i = 0; i < 8; i++) cpArr[i] = cube.cp[i];
-                for (let i = 0; i < 12; i++) epArr[i] = cube.ep[i];
-                for (let i = 0; i < used; i++) {
-                  const m = path[i];
-                  const f = BASIC[(m / 3) | 0];
-                  for (let k = 0; k <= m % 3; k++) {
-                    for (let to = 0; to < 8; to++) cpTmp[to] = cpArr[f.cp[to]];
-                    cpArr.set(cpTmp);
-                    for (let to = 0; to < 12; to++) epTmp[to] = epArr[f.ep[to]];
-                    epArr.set(epTmp);
-                  }
-                }
-                const cp = permRank(cpArr, 0, 8, 0);
+            const d2max = state.best - d1 - 1;
+            const cp = sCp[fr];
+            if (d2max >= 0 && cornerDist2[cp] <= d2max) {
+              for (let i = 0; i < 12; i++) epArr[i] = cube.ep[i];
+              for (let i = 0; i < used; i++) {
+                const perm = MOVE_EP[path[i]];
+                for (let to = 0; to < 12; to++) epTmp[to] = epArr[perm[to]];
+                epArr.set(epTmp);
+              }
+              const spc = permRank(epArr, 8, 4, 8);
+              if (cornerSlicePrune[cp * 24 + spc] <= d2max) {
                 const ep = permRank(epArr, 0, 8, 0);
-                const spc = permRank(epArr, 8, 4, 8);
-                const a = cornerSlicePrune[cp * 24 + spc], b = edgeSlicePrune[ep * 24 + spc];
-                if ((a > b ? a : b) <= d2max) {
+                if (edgeSlicePrune[ep * 24 + spc] <= d2max) {
                   const budget = { nodes: 0, limit: Math.max(0, sliceNodes - nodes), exceeded: false };
                   const sol2 = phase2Search(cp, ep, spc, d2max, budget);
                   nodes += budget.nodes;
@@ -648,7 +691,6 @@ function makeEnumerator(cube, d1, state, mapBack) {
                     if (total.length < state.best) {
                       state.best = total.length;
                       state.bestSol = total;
-                      if (state.log) state.log.push({ best: total.length, d1 });
                     }
                   }
                 }
@@ -657,14 +699,8 @@ function makeEnumerator(cube, d1, state, mapBack) {
             sp--;
             continue;
           }
-          if (depth === P1_MAX_DEPTH) {
-            const ed = phase1ExactDist(sTw[fr], sFl[fr], sSl[fr]);
-            if (ed < 0 || ed > depth) { sp--; continue; }
-          }
-          let h = twistSlicePrune[sTw[fr] * 495 + sSl[fr]];
-          const hb = flipSlicePrune[sFl[fr] * 495 + sSl[fr]]; if (hb > h) h = hb;
-          const hc = twistFlipPrune[sTw[fr] * 2048 + sFl[fr]]; if (hc > h) h = hc;
-          if (h > depth || h === 0) { sp--; continue; }
+          if (depth === P1_MAX_DEPTH) { const ed = phase1ExactDist(sTw[fr], sFl[fr], sSl[fr]); if (ed < 0 || ed > depth) { sp--; continue; } }
+          if (depth > 0 && sTw[fr] === 0 && sFl[fr] === 0 && sSl[fr] === SLICE_GOAL) { sp--; continue; }
         }
         const list = MOVES_BY_PREV[sPrev[fr] + 1];
         if (sNext[fr] < list.length) {
@@ -717,12 +753,62 @@ function longPassSet(faceletStrs, states, totalNodeBudget) {
   return used;
 }
 
+
+// Kernel long phase-1 pass: resumable enumerators (d1=13,14 per view),
+// worst cubes first, each cube capped at 12M nodes in 4M slices per
+// (view, depth) combo, 70M nodes total. Deterministic node budgeting.
+function longPassKernel(faceletStrs, states, totalNodeBudget) {
+  const combos = [];
+  for (const vi of [1, 3, 5, 0, 2, 4]) for (const d1 of [13, 14]) combos.push([d1, vi]);
+  const mem = new Uint8Array(wasmMem.buffer);
+  const eligible = states
+    .map((state, i) => ({ state, i, views: makeViews(faceletStrs[i]), enums: new Array(combos.length).fill(null) }))
+    .filter((x) => x.state.best > 16)
+    .sort((a, b) => b.state.best - a.state.best || a.i - b.i);
+  let used = 0;
+  const stepCombo = (item, ci) => {
+    if (used >= totalNodeBudget || item.state.best <= 16) return 0;
+    const [d1, vi] = combos[ci];
+    let en = item.enums[ci];
+    if (en && en.done) return 0;
+    if (!en) {
+      const cube = item.views[vi].cube;
+      mem.set(cube.ep, OFF.EP_IN);
+      kernel.initEnum(twistCoord(cube.co), flipCoord(cube.eo), sliceCoord(cube.ep), permRank(cube.cp, 0, 8, 0), d1, item.state.best);
+      en = { blob: mem.slice(OFF.ENUM_STATE, OFF.ENUM_STATE + 2048), done: false };
+      item.enums[ci] = en;
+    }
+    mem.set(en.blob, OFF.ENUM_STATE);
+    kernel.setEnumBest(item.state.best);
+    const found = kernel.stepEnum(Math.min(4000000, totalNodeBudget - used));
+    const nodes = kernel.nodesUsed();
+    used += nodes;
+    en.done = kernel.enumDone() === 1;
+    en.blob = mem.slice(OFF.ENUM_STATE, OFF.ENUM_STATE + 2048);
+    if (found > 0) {
+      const moves = Array.from(mem.subarray(OFF.SOL, OFF.SOL + found));
+      const total = simplify(item.views[vi].map(moves));
+      if (total.length < item.state.best) { item.state.best = total.length; item.state.bestSol = total; }
+    }
+    return nodes;
+  };
+  for (const item of eligible) {
+    let cubeUsed = 0;
+    for (let ci = 0; ci < combos.length && cubeUsed < 12000000 && used < totalNodeBudget; ci++) {
+      cubeUsed += stepCombo(item, ci);
+    }
+    if (used >= totalNodeBudget) break;
+  }
+  return used;
+}
+
 function solveSet(faceletStrs) {
   const states = faceletStrs.map((s) => {
     const sol = solveCube(s);
     return { best: sol.length, bestSol: sol };
   });
-  longPassSet(faceletStrs, states, 26000000);
+  if (kernel) longPassKernel(faceletStrs, states, 70000000);
+  else longPassSet(faceletStrs, states, 26000000);
   return states.map((st) => st.bestSol);
 }
 
@@ -731,7 +817,7 @@ function solveCube(faceletStr) {
   let best = 21, bestSol = null;
   for (const view of views) {
     const budget = { nodes: 0, limit: 450000, exceeded: false };
-    const res = searchView(view.cube, best, budget, [9, 10, 8, 11, 7, 12, 6]);
+    const res = searchAny(view.cube, best, budget, [9, 10, 8, 11, 7, 12, 6]);
     if (res) {
       const mapped = simplify(view.map(res.moves));
       if (mapped.length < best) { best = mapped.length; bestSol = mapped; }
@@ -742,7 +828,7 @@ function solveCube(faceletStr) {
     best = 23;
     for (const view of views) {
       const budget = { nodes: 0, limit: 3000000, exceeded: false };
-      const res = searchView(view.cube, best, budget, [9, 10, 8, 11, 7, 12, 6]);
+      const res = searchAny(view.cube, best, budget, [9, 10, 8, 11, 7, 12, 6]);
       if (res) {
         const mapped = simplify(view.map(res.moves));
         if (mapped.length < best) { best = mapped.length; bestSol = mapped; }
